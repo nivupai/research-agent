@@ -14,7 +14,13 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Literal, Protocol
 
 from bioagent.kg import queries as q
-from bioagent.kg.aliases import ALIAS_GROUPS, canonical_alias, expand_gene_query
+from bioagent.kg.aliases import (
+    ALIAS_GROUPS,
+    canonical_alias,
+    expand_gene_query,
+    gene_alias,
+    name_key,
+)
 
 Action = Literal["any", "activator", "inhibitor"]
 EntityKindFilter = Literal["Gene", "Drug", "Disease"]
@@ -110,6 +116,12 @@ def _collect_pmids(items: Iterable[Mapping[str, Any]]) -> list[str]:
     return list(seen)[:MAX_TITLE_PMIDS]
 
 
+def _names_query(node: Mapping[str, Any], key: str) -> bool:
+    """True when the gene's symbol, name or a mention text equals the query key."""
+    texts = [node.get("symbol"), node.get("name"), *(node.get("synonyms") or [])]
+    return any(t and name_key(str(t)) == key for t in texts)
+
+
 class GraphService:
     def __init__(self, store: Reader) -> None:
         self.store = store
@@ -178,6 +190,11 @@ class GraphService:
             genes = await self._genes_by_symbol(ALIAS_GROUPS[alias])
             if genes:
                 return [str(g["id"]) for g in genes]
+        symbol = gene_alias(text)
+        if symbol is not None and kind in (None, "Gene"):
+            genes = await self._genes_by_symbol([symbol])
+            if genes:
+                return [str(genes[0]["id"])]
         if ":" in text:
             rows = await self.store.read(q.GET_ENTITY, {"id": text}, max_records=1)
             if rows:
@@ -186,6 +203,74 @@ class GraphService:
         if not hits:
             raise EntityNotFoundError(f"no graph entity matches {text!r}")
         return [str(hits[0]["id"])]
+
+    async def _resolve_target_gene(self, target: str) -> tuple[list[str], dict[str, Any]]:
+        """Pick the gene a drug-target name means.
+
+        Text-mined graph nodes collect the mention texts PubTator linked to them, and
+        PubTator links some abbreviations to the wrong gene ("PARP" to COL11A2, "COX-2" to
+        the mitochondrial COX2). Among the genes whose symbol, name or mention texts equal
+        the query (ignoring case and punctuation), prefer, in order: genes with curated
+        ChEMBL drug mechanisms (the query asks for drugs), an exact symbol match, then the
+        better-attested gene. With no such gene the top text-search hit is used.
+        """
+        text = target.strip()
+        if not text:
+            raise q.QueryValidationError("empty entity name")
+        key = name_key(text)
+        exact = await self.store.read(
+            q.FIND_EXACT,
+            {"raw": text, "lower": text.lower(), "upper": text.upper(), "limit": q.MAX_LIMIT},
+            max_records=q.MAX_LIMIT,
+        )
+        fuzzy = await self.store.read(
+            q.FIND_FULLTEXT,
+            {"lucene": q.lucene_query(text), "limit": q.MAX_LIMIT},
+            max_records=q.MAX_LIMIT,
+        )
+        genes: dict[str, Mapping[str, Any]] = {}
+        for row in [*exact, *fuzzy]:
+            if node_kind(row["labels"]) == "Gene" and row["n"].get("symbol"):
+                genes.setdefault(str(row["n"]["id"]), row["n"])
+        naming = [n for n in genes.values() if _names_query(n, key)]
+        if not naming:
+            if not genes:
+                raise EntityNotFoundError(f"no gene/target matches {target!r}")
+            hits = await self._search(text, "Gene", 3)
+            symbol = str((hits[0] if hits else next(iter(genes.values())))["symbol"])
+            return [symbol], {"query": text, "chosen": symbol, "rule": "top text-search hit"}
+        counts = await self.store.read(
+            q.CURATED_TARGET_COUNTS,
+            {"ids": [str(n["id"]) for n in naming]},
+            max_records=len(naming),
+        )
+        curated = {str(r["id"]): int(r["n"] or 0) for r in counts}
+
+        def precedence(node: Mapping[str, Any]) -> tuple[bool, bool, int]:
+            return (
+                curated.get(str(node["id"]), 0) > 0,
+                name_key(str(node["symbol"])) == key,
+                int(node.get("papers") or 0),
+            )
+
+        naming.sort(key=precedence, reverse=True)
+        candidates = [
+            {
+                "id": str(n["id"]),
+                "symbol": str(n["symbol"]),
+                "exact_symbol": precedence(n)[1],
+                "curated_targets": curated.get(str(n["id"]), 0),
+                "papers": precedence(n)[2],
+            }
+            for n in naming
+        ]
+        chosen = str(naming[0]["symbol"])
+        return [chosen], {
+            "query": text,
+            "chosen": chosen,
+            "rule": "genes named by the query: curated drug targets > exact symbol > papers",
+            "candidates": candidates[:5],
+        }
 
     # --- tools -------------------------------------------------------------------------
     async def find_entity(
@@ -199,6 +284,13 @@ class GraphService:
                 "name": alias,
                 "members": await self._genes_by_symbol(ALIAS_GROUPS[alias]),
                 "note": f"{alias} is a protein complex/family; queries expand to all subunits.",
+            }
+        symbol = gene_alias(name)
+        if symbol is not None and kind in (None, "Gene"):
+            payload["gene_alias"] = {
+                "symbol": symbol,
+                "genes": await self._genes_by_symbol([symbol]),
+                "note": f"{name.strip()} is a common name for {symbol}.",
             }
         payload["entities"] = await self._search(name, kind, limit)
         payload["next_step"] = (
@@ -265,13 +357,17 @@ class GraphService:
             raise q.QueryValidationError("action must be one of any, activator, inhibitor")
         limit = q.clamp_limit(limit)
         alias, symbols = expand_gene_query(target)
+        resolution: dict[str, Any] | None = None
         if alias is None:
-            known = await self._genes_by_symbol(symbols)
-            if not known:
-                hits = await self._search(target, "Gene", 3)
-                if not hits:
-                    raise EntityNotFoundError(f"no gene/target matches {target!r}")
-                symbols = [str(hits[0]["symbol"])]
+            symbol = gene_alias(target)
+            if symbol is None:
+                symbols, resolution = await self._resolve_target_gene(target)
+            else:
+                resolution = {
+                    "query": target.strip(),
+                    "chosen": symbol,
+                    "rule": f"abbreviation: {target.strip()} is a common name for {symbol}",
+                }
         actions = q.CURATED_ACTIONS[action]
         curated = await self.store.read(
             q.drugs_targeting_curated(actions is not None),
@@ -335,6 +431,7 @@ class GraphService:
             "target": target,
             "alias_group": alias,
             "genes": symbols,
+            **({"resolution": resolution} if resolution else {}),
             "action": action,
             "approved_only": approved_only,
             "approval_rule": "approved = ChEMBL max_phase >= 4",

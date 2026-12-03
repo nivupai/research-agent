@@ -164,6 +164,10 @@ GENES_BY_SYMBOL = (
     "MATCH (g:Gene) WHERE g.symbol IN $symbols RETURN g AS n, labels(g) AS labels, "
     "1.0 AS score ORDER BY g.papers DESC"
 )
+CURATED_TARGET_COUNTS = (
+    "MATCH (g:Gene) WHERE g.id IN $ids OPTIONAL MATCH (:Drug)-[t:TARGETS]->(g) "
+    "RETURN g.id AS id, count(t) AS n"
+)
 GET_ENTITY = "MATCH (n:Entity {id: $id}) RETURN n, labels(n) AS labels"
 
 

@@ -10,7 +10,12 @@ from typing import Any
 import pytest
 
 from bioagent.kg import queries as q
-from bioagent.kg.aliases import alias_groups_for, canonical_alias, expand_gene_query
+from bioagent.kg.aliases import (
+    alias_groups_for,
+    canonical_alias,
+    expand_gene_query,
+    gene_alias,
+)
 from bioagent.kg.builder import GraphBuilder
 from bioagent.kg.chembl import parse_phase, parse_target, pick_molecule
 from bioagent.kg.model import Mention, ParsedDoc, Relation
@@ -84,6 +89,44 @@ def test_aliases() -> None:
     assert alias == "AMPK" and "PRKAA1" in genes and len(genes) == 7
     assert expand_gene_query("mgmt") == (None, ["MGMT"])
     assert set(alias_groups_for("MTOR")) == {"MTORC1", "MTORC2"}
+
+
+@pytest.mark.parametrize(
+    ("name", "group", "member"),
+    [
+        ("PARP", "PARP", "PARP1"),
+        ("parps", "PARP", "PARP2"),
+        ("poly(ADP-ribose) polymerase", "PARP", "PARP1"),
+        ("HDAC", "HDAC", "HDAC1"),
+        ("histone deacetylases", "HDAC", "HDAC6"),
+        ("VEGFR", "VEGFR", "KDR"),
+        ("MEK", "MEK", "MAP2K1"),
+        ("ERK1/2", "ERK", "MAPK3"),
+        ("CDK4/6", "CDK4/6", "CDK6"),
+        ("cdk 4/6", "CDK4/6", "CDK4"),
+    ],
+)
+def test_family_aliases(name: str, group: str, member: str) -> None:
+    alias, genes = expand_gene_query(name)
+    assert alias == group and member in genes
+    # the text-mined mis-links seen in the graph never come back through a family
+    assert "COL11A2" not in genes and "MAP2K7" not in genes
+
+
+@pytest.mark.parametrize(
+    ("name", "symbol"),
+    [("COX-2", "PTGS2"), ("cox2", "PTGS2"), ("COX 2", "PTGS2"),
+     ("cyclooxygenase-2", "PTGS2"), ("COX-1", "PTGS1"), ("HER2", "ERBB2")],
+)  # fmt: skip
+def test_gene_aliases_map_abbreviations_to_hgnc_symbols(name: str, symbol: str) -> None:
+    assert gene_alias(name) == symbol
+    assert expand_gene_query(name) == (None, [symbol])
+
+
+def test_plain_symbols_are_not_aliases() -> None:
+    for name in ("PARP1", "PTGS2", "EGFR", "MT-CO2"):
+        assert canonical_alias(name) is None and gene_alias(name) is None
+        assert expand_gene_query(name) == (None, [name])
 
 
 # --- ChEMBL parsing ----------------------------------------------------------------------
@@ -302,6 +345,94 @@ async def test_drugs_targeting_labels_sources() -> None:
     assert out["papers"]["1"]["title"] == "T1"
     curated = next(p for qy, p in fake.calls if "[t:TARGETS]" in qy)
     assert "ACTIVATOR" in curated["actions"] and len(curated["symbols"]) == 7
+
+
+# --- target -> gene resolution (regressions: PARP -> COL11A2, COX-2 -> mitochondrial COX2)
+def _gene(node_id: str, symbol: str, papers: int, synonyms: list[str]) -> dict[str, Any]:
+    return {"id": node_id, "name": symbol, "symbol": symbol, "papers": papers,
+            "synonyms": synonyms}  # fmt: skip
+
+
+PTGS2 = _gene("HG:31000", "PTGS2", 31, ["COX-2", "cyclooxygenase-2", "COX2"])
+MITO_COX2 = _gene("HG:5017", "COX2", 24, ["COX-2", "cytochrome c oxidase subunit II"])
+PARP1 = _gene("HG:1222", "PARP1", 81, ["PARP", "PARP-1"])
+COL11A2 = _gene("HG:22547", "COL11A2", 22, ["PARP", "collagen XI"])
+CELECOXIB = {"id": "MESH:D000068579", "name": "Celecoxib", "papers": 50, "max_phase": 4.0}
+
+
+def _resolution_reader(
+    exact: list[dict[str, Any]], fulltext: list[dict[str, Any]], curated: dict[str, int]
+) -> FakeReader:
+    return FakeReader(
+        {
+            "n.symbol = $upper": [{"n": n, "labels": ["Gene"], "score": 10.0} for n in exact],
+            "fulltext": [{"n": n, "labels": ["Gene"], "score": 3.0} for n in fulltext],
+            "g.id IN $ids": [{"id": i, "n": c} for i, c in curated.items()],
+        }
+    )
+
+
+def _curated_symbols(fake: FakeReader) -> list[str]:
+    return next(p for qy, p in fake.calls if "[t:TARGETS]" in qy)["symbols"]
+
+
+async def test_drugs_targeting_family_names_expand_to_members() -> None:
+    fake = FakeReader({})
+    out = await GraphService(fake).drugs_targeting("PARP")
+    assert out["alias_group"] == "PARP" and "PARP1" in out["genes"]
+    assert "COL11A2" not in _curated_symbols(fake)
+    assert not any("fulltext" in qy for qy, _ in fake.calls)  # no text search needed
+
+
+async def test_drugs_targeting_cox2_alias_is_ptgs2() -> None:
+    for name in ("COX-2", "COX2", "cyclooxygenase 2"):
+        fake = _resolution_reader([MITO_COX2], [MITO_COX2, PTGS2], {})
+        out = await GraphService(fake).drugs_targeting(name)
+        assert out["genes"] == ["PTGS2"] and _curated_symbols(fake) == ["PTGS2"]
+        assert out["resolution"]["chosen"] == "PTGS2"
+        assert "abbreviation" in out["resolution"]["rule"]
+
+
+async def test_resolution_prefers_gene_with_curated_drug_targets() -> None:
+    # Ambiguous abbreviation with no alias entry: the text-mined mis-link has more
+    # mentions and papers, but only the real drug target has ChEMBL mechanisms.
+    wrong = _gene("HG:1", "WRONG1", 90, ["XYZ"])
+    right = _gene("HG:2", "RIGHT1", 10, ["XYZ"])
+    fake = _resolution_reader([], [wrong, right], {"HG:1": 0, "HG:2": 3})
+    out = await GraphService(fake).drugs_targeting("XYZ")
+    assert out["genes"] == ["RIGHT1"]
+    assert out["resolution"]["chosen"] == "RIGHT1"
+    assert [c["symbol"] for c in out["resolution"]["candidates"]] == ["RIGHT1", "WRONG1"]
+
+
+async def test_resolution_curated_target_beats_exact_symbol() -> None:
+    # the "COX2" case without the alias table: the exact-symbol node is the wrong gene
+    fake = _resolution_reader([MITO_COX2], [MITO_COX2, PTGS2], {"HG:31000": 5})
+    symbols, res = await GraphService(fake)._resolve_target_gene("cox2")
+    assert symbols == ["PTGS2"] and res["candidates"][1]["exact_symbol"] is True
+
+
+async def test_resolution_without_curated_data_prefers_exact_symbol_then_papers() -> None:
+    fake = _resolution_reader([], [COL11A2, PARP1], {})
+    symbols, _ = await GraphService(fake)._resolve_target_gene("parp")  # no family lookup
+    assert symbols == ["PARP1"]  # both name "PARP"; PARP1 is better attested
+    fake = _resolution_reader([MITO_COX2], [MITO_COX2, PTGS2], {})
+    symbols, _ = await GraphService(fake)._resolve_target_gene("COX2")
+    assert symbols == ["COX2"]  # nothing else to go on: exact symbol stays
+
+
+async def test_resolution_ignores_fuzzy_hits_that_do_not_name_the_query() -> None:
+    fake = _resolution_reader([], [COL11A2, PARP1], {"HG:22547": 0, "HG:1222": 4})
+    symbols, res = await GraphService(fake)._resolve_target_gene("collagen XI")
+    assert symbols == ["COL11A2"] and [c["symbol"] for c in res["candidates"]] == ["COL11A2"]
+
+
+async def test_resolve_and_find_entity_use_gene_aliases() -> None:
+    fake = FakeReader({"WHERE g.symbol IN $symbols RETURN g": [{"n": PTGS2, "labels": ["Gene"]}]})
+    svc = GraphService(fake)
+    assert await svc.resolve("COX-2") == ["HG:31000"]
+    out = await svc.find_entity("COX-2")
+    assert out["gene_alias"]["symbol"] == "PTGS2"
 
 
 async def test_paths_validates_before_querying() -> None:
