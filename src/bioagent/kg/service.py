@@ -358,8 +358,16 @@ class GraphService:
         limit = q.clamp_limit(limit)
         alias, symbols = expand_gene_query(target)
         resolution: dict[str, Any] | None = None
-        if alias is None and gene_alias(target) is None:
-            symbols, resolution = await self._resolve_target_gene(target)
+        if alias is None:
+            symbol = gene_alias(target)
+            if symbol is None:
+                symbols, resolution = await self._resolve_target_gene(target)
+            else:
+                resolution = {
+                    "query": target.strip(),
+                    "chosen": symbol,
+                    "rule": f"abbreviation: {target.strip()} is a common name for {symbol}",
+                }
         actions = q.CURATED_ACTIONS[action]
         curated = await self.store.read(
             q.drugs_targeting_curated(actions is not None),

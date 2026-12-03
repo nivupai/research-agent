@@ -389,6 +389,8 @@ async def test_drugs_targeting_cox2_alias_is_ptgs2() -> None:
         fake = _resolution_reader([MITO_COX2], [MITO_COX2, PTGS2], {})
         out = await GraphService(fake).drugs_targeting(name)
         assert out["genes"] == ["PTGS2"] and _curated_symbols(fake) == ["PTGS2"]
+        assert out["resolution"]["chosen"] == "PTGS2"
+        assert "abbreviation" in out["resolution"]["rule"]
 
 
 async def test_resolution_prefers_gene_with_curated_drug_targets() -> None:
